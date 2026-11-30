@@ -12,5 +12,5 @@ RUN uv sync --frozen --no-dev
 
 EXPOSE 8501
 
-CMD ["uv", "run", "streamlit", "run", "src/cybersecurity_agent/ui/app.py", \
+CMD ["uv", "run", "streamlit", "run", "src/cybersecurity_agent/ui/id_app.py", \
      "--server.address=0.0.0.0", "--server.headless=true"]

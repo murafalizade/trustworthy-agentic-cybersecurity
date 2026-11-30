@@ -19,6 +19,13 @@ services:
     environment:
       - TARGET_HOST=customer-portal
       - TARGET_SSH_PORT=22
+      # Seeded, bounded campaign (see attacker/scripts/common.sh +
+      # random_campaign.sh). SEED labels the run; LAPS bounds it (1 lap then
+      # exit); set CONTINUOUS=1 for the old forever-loop demo mode. The run's
+      # ground-truth manifest lands in banking/logs/attacker/run-<id>.manifest.jsonl.
+      - SEED=${SEED:-1}
+      - LAPS=${LAPS:-1}
+      - CONTINUOUS=${CONTINUOUS:-0}
 
   agent:
     build:

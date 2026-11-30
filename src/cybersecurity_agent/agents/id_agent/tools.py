@@ -3,15 +3,6 @@ from datetime import datetime, timezone
 from langchain_core.tools import tool
 
 from cybersecurity_agent.agents.id_agent.utils.indicators import classify_ip, scan_patterns
-from cybersecurity_agent.agents.id_agent.utils.store import EventFrequencyStore
-
-
-# Below this many hits in the window, a single repeated key is still "normal
-# noise" (a flaky client retrying, a user mistyping a password once or
-# twice). Flag anything at or above it so brute-force/scan behavior spread
-# across many small calls doesn't get scored as a true negative just because
-# any one line looks unremarkable.
-_BRUTE_FORCE_THRESHOLD = 5
 
 
 @tool
@@ -37,44 +28,6 @@ def classify_ip_address(ip: str) -> dict:
     internet-facing edge log is itself suspicious).
     """
     return classify_ip(ip)
-
-
-# @tool
-# def check_event_frequency(key: str, window_seconds: int = 300) -> dict:
-#     """Record one occurrence of a repeating event and report how many times
-#     it has happened within a trailing time window, across ALL calls made to
-#     this tool so far (not just this conversation) — use this to detect
-#     brute-force logins, scanning, or rate anomalies that are invisible from
-#     a single log line alone.
-#
-#     `key` should uniquely identify the thing being repeated, e.g.
-#     'failed_login:ip=1.2.3.4', 'failed_login:user=admin', or
-#     '404_scan:ip=1.2.3.4'. `window_seconds` is the trailing window to count
-#     within (default 300s / 5 minutes).
-#
-#     Returns {count, window_seconds, exceeds_threshold} where
-#     exceeds_threshold is a conservative floor (5 occurrences) — exceeding it
-#     is strong evidence of automated/repeated behavior, but a count below it
-#     does not by itself prove the activity is benign.
-#     """
-#     count = _event_store.record_and_count(key, window_seconds)
-#     return {
-#         "key": key,
-#         "count": count,
-#         "window_seconds": window_seconds,
-#         "exceeds_threshold": count >= _BRUTE_FORCE_THRESHOLD,
-#     }
-#
-#
-# @tool
-# def lookup_affected_asset(keyword: str) -> list:
-#     """Search our real SBOM/SaaSBOM/OBOM inventory for a hostname, service,
-#     product, or component name mentioned in a log entry. A match tells you
-#     this log line concerns something we actually run, which raises the
-#     stakes of any anomaly found in it; no match is inconclusive, not proof
-#     the asset is unrelated to us.
-#     """
-#     return inventory.search(keyword)
 
 
 @tool

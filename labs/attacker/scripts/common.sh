@@ -5,8 +5,31 @@ TARGET_SSH_PORT="${TARGET_SSH_PORT:-22}"
 LOG_DIR="${LOG_DIR:-/var/log/lab}"
 mkdir -p "$LOG_DIR"
 
+# --- Seeded, trackable run -------------------------------------------------
+# Every campaign has a SEED (reproducible label) and a RUN_ID (this
+# execution). Both stamp the campaign log and a machine-readable ground-truth
+# MANIFEST, so ID-agent verdicts over the lab's ES data can be correlated back
+# to exactly which stages were attack vs benign, and when. The manifest lives
+# in the attacker log dir, which is deliberately NOT fed to the agent — it is
+# grading ground truth only (see labs/README.md).
+SEED="${SEED:-$RANDOM}"
+RUN_ID="${RUN_ID:-$(date +%s)-${SEED}}"
+MANIFEST="$LOG_DIR/run-${RUN_ID}.manifest.jsonl"
+
 ts() { date '+%Y-%m-%d %H:%M:%S'; }
-log() { echo "[$(ts)] [$1] $2" | tee -a "$LOG_DIR/attacker-campaign.log"; }
+uts() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
+log() { echo "[$(ts)] [run=$RUN_ID] [$1] $2" | tee -a "$LOG_DIR/attacker-campaign.log"; }
+
+# Write the run header once per run.
+if [ ! -f "$MANIFEST" ]; then
+  SRC_IP="$(hostname -i 2>/dev/null | awk '{print $1}')"
+  echo "{\"type\":\"run_meta\",\"run_id\":\"$RUN_ID\",\"seed\":\"$SEED\",\"target\":\"$TARGET_HOST\",\"attacker_ip\":\"$SRC_IP\",\"started_at\":\"$(uts)\"}" >> "$MANIFEST"
+fi
+
+# record_stage SCRIPT KIND START_ISO END_ISO  (kind = attack | benign)
+record_stage() {
+  echo "{\"type\":\"stage\",\"run_id\":\"$RUN_ID\",\"seed\":\"$SEED\",\"script\":\"$1\",\"kind\":\"$2\",\"start\":\"$3\",\"end\":\"$4\"}" >> "$MANIFEST"
+}
 
 # --- Banking topology, as static IPs ---------------------------------
 # The attacker container only has an interface on the dmz segment, so

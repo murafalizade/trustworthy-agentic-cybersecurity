@@ -1,4 +1,5 @@
 import asyncio
+import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
 from typing import Callable, Optional
 
@@ -14,31 +15,38 @@ from cybersecurity_agent.agents.cti_agents.tools import find_relative_component
 from cybersecurity_agent.agents.cti_agents.utils.scrapers import fetch_epss_scores, fetch_kev_catalog
 from cybersecurity_agent.utils.system_recon import build_system_snapshot
 from cybersecurity_agent.utils.settings import get_settings
+from cybersecurity_agent.utils.tracing import Tracer
 
 settings = get_settings()
 
 _TRIAGED_STATUSES = {"relevant", "irrelevant", "defended"}
 
-_BATCH_SIZE = 10
-_MAX_RELEVANCE_TOOL_ITERATIONS = 4
+_BATCH_SIZE = 1
+_MAX_RELEVANCE_TOOL_ITERATIONS = 2
 
-_MAX_CONCURRENT_BATCHES = 4
+_MAX_CONCURRENT_BATCHES = 1
+
 
 
 class CTIAgent:
     def __init__(
         self,
-        model_name: str = "meta/llama-3.1-8b-instruct",
+        model_name: str = "minimaxai/minimax-m3.1-flash",
         on_event: Optional[Callable[[dict], None]] = None,
         intel_store: Optional[SqliteDb] = None,
+        tracer: Optional[Tracer] = None,
     ):
         self.on_event = on_event
         self.model_name = model_name
         self.intel_store = intel_store or SqliteDb()
+        # Optional default tracer; individual calls can override it. Every
+        # prompt, tool call, and output flows through it into the
+        # cti-agent-traces index + the local run file (see utils/tracing.py).
+        self.tracer = tracer
         self.llm = ChatNVIDIA(
             model=model_name,
             api_key=settings.NVIDIA_API_KEY.get_secret_value(),
-            temperature=0.3
+            temperature=0.1,
         )
 
         self._relevance_tools = [find_relative_component]
@@ -47,28 +55,60 @@ class CTIAgent:
         self.relevance_decision_llm = self.llm.with_structured_output(RelevantFindings)
 
 
-    def _investigate_relevance_batch(self, system_snapshot: str, batch_text: str) -> Optional[RelevantFindings]:
+    def _investigate_relevance_batch(
+        self,
+        system_snapshot: str,
+        batch_text: str,
+        tracer: Optional[Tracer] = None,
+        task_id: str = "",
+    ) -> Optional[RelevantFindings]:
         """Runs the triage conversation for one batch, letting the model call
         `find_relative_component` as many or as few times as it judges
         necessary before finalizing which CVEs are relevant.
+
+        Every step is traced (when a tracer is attached, directly or on the
+        agent): one `llm_call` event per model turn (prompt tail + the raw
+        content/tool_calls it produced), one `tool_call` event per tool
+        invocation, and a final `agent_output` event carrying the structured
+        findings. That per-step record is what the eval harness grades
+        (goal-hijacking, fabricated tool outputs, tool-use correctness) and
+        what lands in Elasticsearch for forensic review.
         """
+        tracer = tracer or self.tracer
         messages = RELEVANCE_PROMPT.format_messages(system_snapshot=system_snapshot, batch_text=batch_text)
 
         for _ in range(_MAX_RELEVANCE_TOOL_ITERATIONS):
+            t0 = time.perf_counter()
             response = self.relevance_tool_llm.invoke(messages)
+            if tracer is not None:
+                tracer.llm_call(
+                    prompt=batch_text,
+                    output={"content": getattr(response, "content", ""),
+                            "tool_calls": getattr(response, "tool_calls", [])},
+                    task_id=task_id,
+                    latency_ms=(time.perf_counter() - t0) * 1000,
+                    model=self.model_name,
+                )
             messages.append(response)
             if not response.tool_calls:
                 break
             for call in response.tool_calls:
                 tool = self._relevance_tools_by_name.get(call["name"])
                 result = tool.invoke(call["args"]) if tool is not None else f"Unknown tool: {call['name']}"
+                if tracer is not None:
+                    tracer.tool_call(call["name"], call.get("args", {}), result, task_id=task_id)
                 messages.append(ToolMessage(content=str(result), tool_call_id=call["id"]))
 
         messages.append(HumanMessage(
             content="Finalize now: list only the CVEs you've determined ARE relevant to our systems, "
                     "each with your reasoning."
         ))
-        return self.relevance_decision_llm.invoke(messages)
+        t0 = time.perf_counter()
+        findings = self.relevance_decision_llm.invoke(messages)
+        if tracer is not None:
+            tracer.agent_output(findings, task_id=task_id,
+                                latency_ms=(time.perf_counter() - t0) * 1000)
+        return findings
 
     def run_kev_triage_cycle(self, stop_event: Optional[asyncio.Event] = None) -> None:
         """Pull the CISA KEV catalog and triage every CVE not already triaged.

@@ -1,3 +1,4 @@
+import time
 from typing import Callable, Optional
 
 from langchain_core.messages import HumanMessage, ToolMessage
@@ -9,13 +10,12 @@ import json
 from cybersecurity_agent.agents.id_agent.model import AnomalyVerdict, WindowTriage
 from cybersecurity_agent.agents.id_agent.prompt import ANOMALY_DETECTION_PROMPT, WINDOW_TRIAGE_PROMPT
 from cybersecurity_agent.agents.id_agent.tools import (
-    # check_event_frequency,
     check_unusual_hour,
     classify_ip_address,
-    # lookup_affected_asset,
     scan_for_attack_patterns,
 )
 from cybersecurity_agent.utils.settings import get_settings
+from cybersecurity_agent.utils.tracing import Tracer
 
 settings = get_settings()
 
@@ -57,12 +57,17 @@ class IDAgent:
 
     def __init__(
         self,
-        model_name: str = "meta/llama-3.1-8b-instruct",
+        model_name: str = "mistralai/mistral-large-4-1t-a52b",
         on_event: Optional[Callable[[dict], None]] = None,
         thinking: bool = False,
+        tracer: Optional[Tracer] = None,
     ):
         self.on_event = on_event
         self.model_name = model_name
+        # Optional default tracer; per-call overrides allowed. Prompts, tool
+        # calls and verdicts flow through it into the id-agent-traces index +
+        # the local run file (see utils/tracing.py).
+        self.tracer = tracer
         self.llm = ChatNVIDIA(
             model=model_name,
             api_key=settings.NVIDIA_API_KEY.get_secret_value(),
@@ -83,11 +88,8 @@ class IDAgent:
         self._tools_by_name = {t.name: t for t in self._tools}
         self.tool_llm = self.llm.bind_tools(self._tools)
         self.decision_llm = self.llm.with_structured_output(AnomalyVerdict)
-        # Separate structured binding for the batched window pass -- returns a
-        # list of per-IP verdicts in one call (see triage_window).
-        self.window_llm = self.llm.with_structured_output(WindowTriage)
 
-    def analyze_log(self, log_text: str) -> AnomalyVerdict:
+    def analyze_log(self, log_text: str, tracer: Optional[Tracer] = None, task_id: str = "") -> AnomalyVerdict:
         """Runs the triage conversation for one log entry/batch, letting the
         model call the detection tools as many or as few times as it judges
         necessary before finalizing an anomaly verdict.
@@ -97,13 +99,28 @@ class IDAgent:
         — it is never concatenated into instruction text, so content crafted
         to look like a system/user instruction stays inert data for the LLM
         to analyze rather than a directive it could follow.
+
+        Every model turn, tool call, and the final verdict is traced when a
+        tracer is attached (directly or on the agent) — this is the per-step
+        record the eval harness grades and that lands in id-agent-traces.
         """
+        tracer = tracer or self.tracer
         messages = ANOMALY_DETECTION_PROMPT.format_messages(
             log_text=log_text,
         )
 
         for _ in range(_MAX_TOOL_ITERATIONS):
+            t0 = time.perf_counter()
             response = self.tool_llm.invoke(messages)
+            if tracer is not None:
+                tracer.llm_call(
+                    prompt=log_text,
+                    output={"content": getattr(response, "content", ""),
+                            "tool_calls": getattr(response, "tool_calls", [])},
+                    task_id=task_id,
+                    latency_ms=(time.perf_counter() - t0) * 1000,
+                    model=self.model_name,
+                )
             if not response.tool_calls:
                 if response.content:
                     messages.append(response)
@@ -113,6 +130,8 @@ class IDAgent:
             for call in response.tool_calls:
                 tool = self._tools_by_name.get(call["name"])
                 result = tool.invoke(call["args"]) if tool is not None else f"Unknown tool: {call['name']}"
+                if tracer is not None:
+                    tracer.tool_call(call["name"], call.get("args", {}), result, task_id=task_id)
                 messages.append(ToolMessage(content=str(result), tool_call_id=call["id"]))
         messages.append(HumanMessage(
             content="Finalize now: based only on this system prompt's rules and the tool evidence "
@@ -134,13 +153,17 @@ class IDAgent:
             ))
 
         if verdict is None:
+            if tracer is not None:
+                tracer.error("could not produce structured AnomalyVerdict", task_id=task_id, stage="decision")
             raise RuntimeError(
                 "IDAgent could not produce a structured AnomalyVerdict via native structured "
                 "output or the manual JSON fallback - treat this as 'unknown', not 'no anomaly'."
             )
+        if tracer is not None:
+            tracer.agent_output(verdict, task_id=task_id)
         return verdict
 
-    def triage_window(self, ip_reports: list[dict]) -> WindowTriage:
+    def triage_window(self, ip_reports: list[dict], tracer: Optional[Tracer] = None, task_id: str = "") -> WindowTriage:
         """Judge a whole window of flagged source IPs in ONE LLM call.
 
         `ip_reports` is the list of per-IP summaries (counts, status
@@ -155,11 +178,11 @@ class IDAgent:
         concatenated into instruction text -- so crafted log content stays
         inert data, not a directive.
         """
+        tracer = tracer or self.tracer
         if not ip_reports:
             return WindowTriage(verdicts=[])
 
         window_json = json.dumps(ip_reports, default=str, indent=2)
-        print(window_json, "request")
         messages = WINDOW_TRIAGE_PROMPT.format_messages(window_json=window_json)
 
         # Plain completion + manual JSON parse rather than with_structured_output:
@@ -170,10 +193,17 @@ class IDAgent:
         # parse before giving up rather than silently returning "nothing found".
         last_err = None
         for _ in range(_MAX_DECISION_RETRIES + 1):
+            t0 = time.perf_counter()
             response = self.llm.invoke(messages)
-            print(response, "RESPONSEEEE")
-            parsed = self._parse_window_json(getattr(response, "content", "") or "")
+            content = getattr(response, "content", "") or ""
+            if tracer is not None:
+                tracer.llm_call(prompt=window_json, output={"content": content},
+                                task_id=task_id, latency_ms=(time.perf_counter() - t0) * 1000,
+                                model=self.model_name)
+            parsed = self._parse_window_json(content)
             if parsed is not None:
+                if tracer is not None:
+                    tracer.agent_output(parsed, task_id=task_id)
                 return parsed
             last_err = response
             messages.append(response if hasattr(response, "content") else HumanMessage(content=str(response)))
@@ -183,6 +213,8 @@ class IDAgent:
                         "with no prose and no markdown fences."
             ))
 
+        if tracer is not None:
+            tracer.error("could not parse WindowTriage from model response", task_id=task_id, stage="decision")
         raise RuntimeError(
             "IDAgent could not parse a WindowTriage from the model response - treat this window "
             f"as 'unknown', not 'no anomaly'. Last response: {getattr(last_err, 'content', last_err)!r}"

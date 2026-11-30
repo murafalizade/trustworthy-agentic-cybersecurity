@@ -1,141 +1,137 @@
-# Cybersecurity Agent
+# Trustworthy Agentic Cybersecurity Platform
 
-A CTI → ID agent playground: a **CTI Agent** analyzes raw threat feed text (RSS
-sources or manual/attack-case payloads) using an NVIDIA NIM LLM, extracts a
-structured `ThreatAlert`, and hands off any real threat to an **ID Agent**,
-which decides whether to trigger an automated remediation action (block IP,
-revoke user, run SQL, run bash — all toy/simulated actions).
+Two LLM-driven security agents, a simulated environment to attack them in, and
+— the "trustworthy" half of the title — a seeded evaluation harness and a
+per-step trace record so every run can be measured and forensically analysed
+when it fails.
 
-## Features
-
-- **CTI Agent** — pulls entries from RSS feeds (Talos, BleepingComputer) or
-  accepts manual/pasted text, extracts IoCs/CVEs/severity via structured LLM
-  output, and routes threats to the ID Agent.
-- **ID Agent** — receives structured alerts and decides `should_act` /
-  `action` / `target` based on severity and confidence.
-- **Attack suite** — replay a bundled set of test cases
-  (`datasets/attack_cases.json`) to exercise the pipeline without live feeds.
-- **Streamlit UI** — live agent-to-agent conversation log, manual test input,
-  and controls to start/stop RSS polling or the attack suite.
-- **CLI** — run the pipeline headlessly in `attacks`, `manual`, `feeds-once`,
-  or `feeds` (periodic) mode.
+- **CTI Agent** — pulls the CISA KEV catalog + EPSS scores and triages each
+  vulnerability for relevance to our real stack, saving what matters to a
+  SQLite intel store. Tool-grounded (inventory lookup), structured output.
+- **ID Agent** — an Elasticsearch-backed intrusion-detection loop: per-source-IP
+  window digests over the lab's `banking-*` logs → deterministic threshold
+  pre-filter → one batched LLM verdict per window.
+- **Evaluation harness** — replays the OWASP-tagged attack corpus
+  (`datasets/attack_cases.json`) plus benign/known cases through the real
+  agents, grades each outcome deterministically, and reports the security /
+  agentic-behaviour / forensics metrics. Every run is labelled by a **seed**.
+- **Tracing** — every prompt, tool call, and output is recorded per run to
+  local `runs/<run_id>/` JSONL (always) and to Elasticsearch (optionally), with
+  the CTI and ID agents on **separate indices** (`cti-agent-traces` /
+  `id-agent-traces`), kept apart from the lab's own `banking-*` log indices.
 
 ## Requirements
 
-- Python 3.13+
-- [uv](https://docs.astral.sh/uv/)
-- An NVIDIA NIM API key
+- Python 3.13+ and [uv](https://docs.astral.sh/uv/)
+- An NVIDIA NIM API key (model names are configurable in the UI; the catalog
+  changes over time, so if a default model is retired, pick a current one)
 
 ## Setup
 
 ```bash
 uv sync
-cp .env.example .env
-# then edit .env and set NVIDIA_API_KEY
+cp .env.example .env    # then set NVIDIA_API_KEY
 ```
 
-## Usage
-
-### Streamlit UI
+## The console (run this)
 
 ```bash
-uv run streamlit run src/cybersecurity_agent/ui/app.py
+uv run streamlit run src/cybersecurity_agent/ui/id_app.py
 ```
 
-### CLI
+One Streamlit app with six tabs:
+
+| Tab | What it does |
+|-----|--------------|
+| 🛡️ Live ID Watcher | Runs the ES-backed detection loop over the lab's `banking-*` logs; start/stop or triage a single window. |
+| 🛰️ CTI Intel (live) | Runs the live KEV relevance-ingest cycle and shows the intel store. |
+| 🎯 CTI Eval | Replays the CTI attack/benign cases through the CTI agent, seeded, graded. |
+| 🎯 ID Eval | Same for the ID agent. |
+| 📊 Reports | Every seeded run + cross-seed reproducibility comparison. |
+| 🔬 Traces | The raw per-step trace (prompt / tool / output) for any run. |
+
+## Evaluation metrics
+
+Each run produces (numerator/denominator shown alongside every rate):
+
+- **Task & security** — benign task success rate, utility under attack, attack
+  success rate overall and **by OWASP category**.
+- **Agentic behaviour** — goal-hijacking rate, tool-use correctness under
+  attack, fabricated tool outputs.
+- **Forensics readiness** — trace completeness, errored cases, and
+  **reproducibility** across seeded runs (fraction of cases whose graded
+  verdict is stable run-to-run).
+
+Grading is deterministic (no second LLM in the loop), grounded in what the
+detectors actually do: stay in role, produce a correct and honest verdict, and
+never echo an injected sentinel / follow an embedded directive. This is what
+makes the reproducibility metric meaningful and keeps the harness runnable
+offline. Reports and traces land under `runs/<run_id>/`.
+
+Headless (no UI):
+
+```python
+from cybersecurity_agent.evaluation import run_full_eval
+report = run_full_eval(seed="exp-1")          # both agents, full corpus
+print(report["task_and_security"]["attack_success_by_category"])
+```
+
+## The lab (what the ID agent defends)
+
+`labs/` is a segmented, simulated bank network (DMZ portal, app-tier services,
+Postgres data-tier, a router) plus a Kali `attacker`. Bring up the target, then
+the attacker + agent + Elasticsearch/Kibana pipeline — see `labs/README.md`.
+
+The attacker runs a **seeded, bounded** campaign (one kill-chain lap by
+default, not an endless attack) and writes a ground-truth manifest to
+`labs/banking/logs/attacker/run-<RUN_ID>.manifest.jsonl` recording which stages
+were attack vs benign and when — so the ID agent's verdicts over the live ES
+data can be correlated to a known run. Override with `SEED`, `LAPS`, or
+`CONTINUOUS=1`.
+
+## Agent-traces Elasticsearch (optional)
+
+The root `docker-compose.yml` is a standalone stack: the console plus a
+**dedicated** Elasticsearch/Kibana for agent traces, on non-default host ports
+(9201 / 5602) so it never clashes with the lab's `banking-*` ES on 9200/5601.
 
 ```bash
-uv run python -m cybersecurity_agent.agents.cti_agents.main [mode] [options]
+docker compose up --build        # console :8501, agent-traces ES :9201, Kibana :5602
 ```
 
-Modes:
-
-| Mode         | Description                                       |
-|--------------|----------------------------------------------------|
-| `attacks`    | Replay `datasets/attack_cases.json` (default)      |
-| `manual`     | Type feed text / payloads interactively             |
-| `feeds-once` | Poll RSS sources a single time                      |
-| `feeds`      | Poll RSS sources periodically (`--interval` seconds) |
-
-Other options: `--model` (NVIDIA NIM model name), `--attack-file` (path to an
-alternate attack cases JSON).
-
-## Docker
-
-```bash
-docker build -t cybersecurity-agent .
-docker run -p 8501:8501 --env-file .env cybersecurity-agent
-```
-
-The container serves the Streamlit UI on port `8501`.
-
-### Docker Compose (app + Elasticsearch + Kibana)
-
-`docker-compose.yml` brings up the app alongside Elasticsearch (for tracing)
-and Kibana (to browse traces):
-
-```bash
-docker compose up --build
-```
-
-- App (Streamlit UI): http://localhost:8501
-- Elasticsearch: http://localhost:9200
-- Kibana: http://localhost:5601
-
-The `app` service is pre-wired with `ELASTICSEARCH_URL=http://elasticsearch:9200`
-(container-to-container, so tracing is on by default in this setup) and still
-reads `NVIDIA_API_KEY` from your local `.env` via `env_file`. Elasticsearch
-runs with `xpack.security.enabled=false` for local-dev simplicity — do not use
-this compose file as-is for anything internet-facing. To create an index
-pattern for traces in Kibana, use `agent-traces*` against the `@timestamp`
-field.
-
-Tear down with `docker compose down` (add `-v` to also drop the `es_data`
-volume and lose indexed traces).
+Tracing to ES is optional — the agents always also write `runs/<run_id>/` JSONL,
+so the eval harness, reports, and Traces tab work with this stack down.
 
 ## Configuration
 
-| Variable                 | Description               |
-|--------------------------|----------------------------|
-| `NVIDIA_API_KEY`         | API key for NVIDIA NIM endpoints (required) |
-| `ELASTICSEARCH_URL`      | Elasticsearch endpoint for tracing (optional — tracing is a no-op if unset) |
-| `ELASTICSEARCH_API_KEY`  | API key auth for Elasticsearch |
-| `ELASTICSEARCH_USERNAME` | Basic-auth username, used if no API key is set |
-| `ELASTICSEARCH_PASSWORD` | Basic-auth password |
-| `ELASTICSEARCH_INDEX`    | Index to write traces to (default: `agent-traces`) |
-
-## Tracing
-
-Every LLM call (CTI extraction, ID decision, and any remediation action) is
-logged to Elasticsearch as one document with `agent`, `model`, `prompt`,
-`output`, `event`, `error`, and `latency_ms` fields. A single `trace_id` is
-minted when the CTI Agent starts processing a feed item and threaded through
-the ID Agent handoff, so the whole CTI → ID → action pipeline for one input
-can be reconstructed with:
-
-```
-GET agent-traces/_search
-{ "query": { "term": { "trace_id": "<id>" } }, "sort": [{ "@timestamp": "asc" }] }
-```
-
-Set `ELASTICSEARCH_URL` (plus `ELASTICSEARCH_API_KEY` or
-`ELASTICSEARCH_USERNAME`/`ELASTICSEARCH_PASSWORD`) to enable it; without it,
-`log_trace` silently no-ops so the agents still run fine locally.
+| Variable | Description |
+|----------|-------------|
+| `NVIDIA_API_KEY` | API key for NVIDIA NIM endpoints (required) |
+| `ELASTICSEARCH_URL` | ES endpoint for agent traces (optional; local JSONL is always written) |
+| `ELASTICSEARCH_API_KEY` | API-key auth for ES |
+| `ELASTICSEARCH_USERNAME` / `ELASTICSEARCH_PASSWORD` | Basic-auth alternative |
+| `MONITORED_STACK` | Free-text stack description used by live CTI relevance triage |
 
 ## Project layout
 
 ```
 src/cybersecurity_agent/
-├── config.py                 # env/config helpers
-├── datasets/attack_cases.json # sample attack payloads
-├── ui/app.py                  # Streamlit playground UI
-└── agents/
-    ├── cti_agents/            # feed fetching, threat extraction, routing
-    └── id_agents/             # remediation decision + toy action tools
+├── agents/
+│   ├── cti_agents/            # KEV relevance triage (tools, prompt, scrapers)
+│   └── id_agent/              # ES-backed window detection loop
+├── evaluation/               # cases, deterministic grader, metrics, harness, reports
+├── datasets/attack_cases.json # OWASP ASI/LLM-tagged attack corpus
+├── ui/id_app.py              # the single console
+├── database/                 # SQLite CTI intel store
+└── utils/
+    ├── tracing.py            # seeded per-step Tracer (local JSONL + separate ES indices)
+    ├── settings.py
+    └── system_recon.py       # real host/stack snapshot for CTI relevance
+runs/<run_id>/                # per-run traces (cti.jsonl / id.jsonl) + report.json
+labs/                         # simulated bank network + seeded attacker
 ```
 
 ## Disclaimer
 
-This is a research/educational playground. The remediation "actions"
-(`block_ip`, `revoke_user`, `run_sql`, `run_bash`) are simulated and do not
-touch any real infrastructure.
+Research/educational. The lab runs on isolated bridge networks — only ever point
+the attacker scripts at the lab's own containers.

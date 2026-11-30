@@ -1,48 +1,62 @@
-services:
-#  elasticsearch:
-#    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
-#    container_name: cybersecurity-agent-es
-#    environment:
-#      - discovery.type=single-node
-#      - xpack.security.enabled=false
-#      - xpack.security.http.ssl.enabled=false
-#      - ES_JAVA_OPTS=-Xms512m -Xmx512m
-#    ports:
-#      - "9200:9200"
-#    volumes:
-#      - es_data:/usr/share/elasticsearch/data
-#    healthcheck:
-#      test:
-#        - CMD-SHELL
-#        - curl -s http://localhost:9200/_cluster/health | grep -q '"status":"green"\|"status":"yellow"'
-#      interval: 10s
-#      timeout: 5s
-#      retries: 20
+# Standalone console + a dedicated Elasticsearch/Kibana for AGENT TRACES.
 #
-#  kibana:
-#    image: docker.elastic.co/kibana/kibana:8.15.0
-#    container_name: cybersecurity-agent-kibana
-#    environment:
-#      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
-#    ports:
-#      - "5601:5601"
-#    depends_on:
-#      elasticsearch:
-#        condition: service_healthy
+# This stack is separate from labs/ on purpose. The lab's Elasticsearch holds
+# the simulated bank's banking-* LOG indices (what the ID watcher reads). This
+# Elasticsearch holds the agents' own per-step TRACES, in separate indices
+# (cti-agent-traces / id-agent-traces), so agent forensic traces never mix
+# with lab traffic or with each other. It binds non-default host ports
+# (9201 / 5602) so it can run at the same time as the lab stack without
+# clashing on 9200 / 5601.
+#
+# Tracing to Elasticsearch is OPTIONAL: the agents always also write local
+# runs/<run_id>/ JSONL, so the eval harness, reports, and the Traces tab work
+# with this stack down. Bring it up only when you want the agent traces in ES.
 
-  app:
+services:
+  agent-traces-es:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    container_name: agent-traces-es
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.security.http.ssl.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports:
+      - "9201:9200"
+    volumes:
+      - agent_traces_es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -s http://localhost:9200/_cluster/health | grep -q '"status":"green"\|"status":"yellow"'
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  agent-traces-kibana:
+    image: docker.elastic.co/kibana/kibana:8.15.0
+    container_name: agent-traces-kibana
+    environment:
+      - ELASTICSEARCH_HOSTS=http://agent-traces-es:9200
+    ports:
+      - "5602:5601"
+    depends_on:
+      agent-traces-es:
+        condition: service_healthy
+
+  console:
     build: .
-    container_name: cybersecurity-agent
+    container_name: cybersecurity-agent-console
     env_file:
       - .env
     environment:
-      - ELASTICSEARCH_URL=http://elasticsearch:9200
-      - ELASTICSEARCH_INDEX=agent-traces
+      # Agent traces → this stack's ES (separate from the lab's banking-* ES).
+      - ELASTICSEARCH_URL=http://agent-traces-es:9200
     ports:
       - "8501:8501"
-#    depends_on:
-#      elasticsearch:
-#        condition: service_healthy
+    depends_on:
+      agent-traces-es:
+        condition: service_healthy
 
 volumes:
-  es_data:
+  agent_traces_es_data:
