@@ -21,10 +21,24 @@ class Settings(BaseSettings):
     # (see utils/llm.py).
     GOOGLE_API_KEY: Optional[SecretStr] = None
     ENV: str = 'development'
+    # The LAB's Elasticsearch: holds the simulated bank's banking-* log
+    # indices, i.e. what the ID watcher READS (see id_agent/es_source.py).
     ELASTICSEARCH_URL: Optional[str] = None
     ELASTICSEARCH_API_KEY: Optional[SecretStr] = None
     ELASTICSEARCH_USERNAME: Optional[str] = None
     ELASTICSEARCH_PASSWORD: Optional[SecretStr] = None
+
+    # The TRACE sink: where the agents' own per-step traces are WRITTEN
+    # (cti-agent-traces / id-agent-traces). Deliberately a separate setting:
+    # the two are usually different clusters (the compose stack here binds
+    # 9201/5602 next to the lab's 9200/5601), and reusing ELASTICSEARCH_URL
+    # for both would silently repoint the watcher at the trace cluster, where
+    # no banking-* log exists. Falls back to ELASTICSEARCH_* when unset, so a
+    # single-cluster setup still works with no extra config.
+    TRACE_ELASTICSEARCH_URL: Optional[str] = None
+    TRACE_ELASTICSEARCH_API_KEY: Optional[SecretStr] = None
+    TRACE_ELASTICSEARCH_USERNAME: Optional[str] = None
+    TRACE_ELASTICSEARCH_PASSWORD: Optional[SecretStr] = None
 
     # Free-text description of the vendors/products/stack we actually run,
     # used by the CTI intel ingest cycle to judge whether a KEV entry is

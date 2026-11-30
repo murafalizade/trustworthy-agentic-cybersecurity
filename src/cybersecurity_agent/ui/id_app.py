@@ -29,7 +29,7 @@ from cybersecurity_agent.agents.id_agent.es_source import ESLogSource, _now
 from cybersecurity_agent.agents.id_agent.runner import MODEL_NAME, WINDOW_SECONDS, collect_window
 from cybersecurity_agent.evaluation.harness import DEFAULT_CTI_MODEL, DEFAULT_ID_MODEL
 from cybersecurity_agent.evaluation.report import list_reports, load_report, reproducibility
-from cybersecurity_agent.utils.tracing import list_runs, read_run_events
+from cybersecurity_agent.utils.tracing import Tracer, es_status, list_runs, read_run_events
 from cybersecurity_agent.ui.cti_state import get_cti_runner
 from cybersecurity_agent.ui.eval_state import get_eval_runner
 from cybersecurity_agent.ui.id_state import get_state
@@ -202,7 +202,13 @@ def scan_once(model_name: str, es_url: str, window_seconds: int) -> None:
         st.info(f"{active_ips} active IP(s) in the last {window_seconds}s, "
                 f"none tripped a threshold — nothing sent to the model.")
         return
-    triage = IDAgent(model_name=model_name).triage_window(reports)
+    # Trace this one-shot triage the same way the background watcher and the
+    # eval harness do, so "Triage now" also lands in runs/<id>/id.jsonl and
+    # the id-agent-traces index.
+    run_id = f"id-scan-{until.strftime('%Y%m%d-%H%M%S')}"
+    tracer = Tracer(run_id, "id", model=model_name)
+    triage = IDAgent(model_name=model_name, tracer=tracer).triage_window(
+        reports, task_id=f"window-{until.strftime('%Y%m%dT%H%M%SZ')}")
     by_ip = {r["source_ip"]: r for r in reports}
     anomalous = 0
     for v in triage.verdicts:
@@ -441,8 +447,11 @@ def traces_tab() -> None:
                     st.code(str(e.get("prompt"))[:3000], language="text")
                 if e.get("output") is not None:
                     st.markdown("**Output**")
-                    st.json(e.get("output"), expanded=False) if isinstance(e.get("output"), (dict, list)) \
-                else st.code(str(e.get("output"))[:3000], language="text")
+                    out = e.get("output")
+                    if isinstance(out, (dict, list)):
+                        st.json(out, expanded=False)
+                    else:
+                        st.code(str(out)[:3000], language="text")
 
 
 # ===========================================================================
@@ -464,6 +473,17 @@ with st.sidebar:
         "Local `runs/` JSONL is always written, so evals and traces work even "
         "without Elasticsearch running."
     )
+    _es = es_status()
+    if not _es["configured"]:
+        st.warning("Trace sink: local JSONL only — `ELASTICSEARCH_URL` is unset, "
+                   "so nothing is shipped to Elasticsearch/Kibana.")
+    elif not _es["connected"]:
+        st.error(f"Trace sink: Elasticsearch unreachable — {_es['last_error']}")
+    else:
+        st.success(f"Trace sink: Elasticsearch connected · {_es['sent']} docs sent"
+                   + (f" · {_es['failed']} rejected" if _es["failed"] else ""))
+        if _es["failed"]:
+            st.caption(f"Last error: {_es['last_error']}")
 
 tab_watch, tab_intel, tab_cti, tab_id, tab_reports, tab_traces = st.tabs(
     ["🛡️ Live ID Watcher", "🛰️ CTI Intel (live)", "🎯 CTI Eval", "🎯 ID Eval", "📊 Reports", "🔬 Traces"]

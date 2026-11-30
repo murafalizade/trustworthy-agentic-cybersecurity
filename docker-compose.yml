@@ -43,6 +43,26 @@ services:
     depends_on:
       agent-traces-es:
         condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -s http://localhost:5601/api/status | grep -q '"level":"available"'
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  # Creates the Kibana data views for cti-agent-traces / id-agent-traces.
+  # Trace docs reaching Elasticsearch is only half of it: without a data view
+  # Kibana Discover shows nothing at all. Runs once, after Kibana is up.
+  agent-traces-kibana-setup:
+    image: curlimages/curl:8.9.1
+    container_name: agent-traces-kibana-setup
+    volumes:
+      - ./kibana:/kibana:ro
+    entrypoint: ["sh", "/kibana/traces-setup.sh"]
+    depends_on:
+      agent-traces-kibana:
+        condition: service_healthy
 
   console:
     build: .
@@ -50,8 +70,11 @@ services:
     env_file:
       - .env
     environment:
-      # Agent traces → this stack's ES (separate from the lab's banking-* ES).
-      - ELASTICSEARCH_URL=http://agent-traces-es:9200
+      # Agent traces → this stack's ES. Set as TRACE_ELASTICSEARCH_URL, NOT
+      # ELASTICSEARCH_URL: the latter is the lab's log cluster that the ID
+      # watcher reads banking-* from, and overriding it here would point the
+      # watcher at this trace cluster, which holds no lab logs at all.
+      - TRACE_ELASTICSEARCH_URL=http://agent-traces-es:9200
     ports:
       - "8501:8501"
     depends_on:

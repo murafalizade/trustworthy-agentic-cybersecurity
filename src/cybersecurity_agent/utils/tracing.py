@@ -12,7 +12,8 @@ Two sinks, used together:
     with no external dependency, so traces survive even when Elasticsearch
     (and the whole lab Docker stack) is not running. This is what the eval
     harness and the Streamlit console read back.
-  * Elasticsearch — written additionally when ``ELASTICSEARCH_URL`` is set.
+  * Elasticsearch — written additionally when ``TRACE_ELASTICSEARCH_URL``
+    (or, as a fallback, ``ELASTICSEARCH_URL``) is set.
     The CTI and ID agents write to SEPARATE indices (``cti-agent-traces`` /
     ``id-agent-traces``) so agent traces never collide with each other, and
     never collide with the lab's own ``banking-*`` log indices.
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import threading
 import time
 import uuid
@@ -33,6 +35,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from cybersecurity_agent.utils.settings import get_settings
+
+log = logging.getLogger(__name__)
 
 settings = get_settings()
 
@@ -59,6 +63,21 @@ _es_init_attempted = False
 _es_templates_ensured: set[str] = set()
 _es_lock = threading.Lock()
 
+# Observable health of the ES sink. A tracing sink that fails silently is
+# worse than no sink at all ("no traces in Kibana" must never be
+# indistinguishable from "nothing happened"), so every failure is recorded
+# here and surfaced by es_status() / the console sidebar.
+_es_stats = {"configured": False, "connected": False, "url": None,
+             "sent": 0, "failed": 0, "last_error": None}
+
+
+def es_status() -> dict:
+    """Snapshot of the Elasticsearch trace sink: whether it is configured,
+    whether the cluster answered, how many trace docs were accepted/rejected,
+    and the last error. Local JSONL tracing is unaffected by all of it."""
+    with _es_lock:
+        return dict(_es_stats)
+
 
 def new_run_id(seed: Optional[str] = None) -> str:
     """Return a run identifier (the seed for an experiment).
@@ -72,6 +91,26 @@ def new_run_id(seed: Optional[str] = None) -> str:
         return uuid.uuid4().hex[:16]
     digest = hashlib.sha256(str(seed).encode("utf-8")).hexdigest()[:12]
     return f"seed-{seed}-{digest}"
+
+
+def _trace_es_config() -> tuple[Optional[str], dict]:
+    """(url, client kwargs) for the trace sink.
+
+    Prefers the dedicated TRACE_ELASTICSEARCH_* settings and falls back to the
+    plain ELASTICSEARCH_* ones, so a single-cluster setup needs no extra
+    config while a split lab-logs / agent-traces setup (the default compose
+    stack) can point them at different clusters."""
+    url = settings.TRACE_ELASTICSEARCH_URL or settings.ELASTICSEARCH_URL
+    api_key = settings.TRACE_ELASTICSEARCH_API_KEY or settings.ELASTICSEARCH_API_KEY
+    user = settings.TRACE_ELASTICSEARCH_USERNAME or settings.ELASTICSEARCH_USERNAME
+    password = settings.TRACE_ELASTICSEARCH_PASSWORD or settings.ELASTICSEARCH_PASSWORD
+
+    kwargs: dict = {"request_timeout": 10}
+    if api_key:
+        kwargs["api_key"] = api_key.get_secret_value()
+    elif user and password:
+        kwargs["basic_auth"] = (user, password.get_secret_value())
+    return url, kwargs
 
 
 def _utc_now_iso() -> str:
@@ -88,26 +127,30 @@ def _get_es_client():
             return _es_client
         _es_init_attempted = True
 
-        if not settings.ELASTICSEARCH_URL:
+        url, kwargs = _trace_es_config()
+        if not url:
+            _es_stats["last_error"] = ("neither TRACE_ELASTICSEARCH_URL nor ELASTICSEARCH_URL "
+                                       "is set - traces are local-only")
             return None
+        _es_stats["configured"] = True
+        _es_stats["url"] = url
         try:
             from elasticsearch import Elasticsearch
         except Exception as exc:  # pragma: no cover - dependency missing
-            print(f"[tracing] elasticsearch client unavailable: {exc}")
+            _es_stats["last_error"] = f"elasticsearch client unavailable: {exc}"
+            log.warning("[tracing] %s", _es_stats["last_error"])
             return None
 
-        kwargs: dict = {"request_timeout": 10}
-        if settings.ELASTICSEARCH_API_KEY:
-            kwargs["api_key"] = settings.ELASTICSEARCH_API_KEY.get_secret_value()
-        elif settings.ELASTICSEARCH_USERNAME and settings.ELASTICSEARCH_PASSWORD:
-            kwargs["basic_auth"] = (
-                settings.ELASTICSEARCH_USERNAME,
-                settings.ELASTICSEARCH_PASSWORD.get_secret_value(),
-            )
         try:
-            _es_client = Elasticsearch(settings.ELASTICSEARCH_URL, **kwargs)
+            _es_client = Elasticsearch(url, **kwargs)
+            # Ping once up front so a wrong URL/port shows up here instead of
+            # as a stream of per-document failures.
+            if not _es_client.ping():
+                raise RuntimeError(f"no response from {url}")
+            _es_stats["connected"] = True
         except Exception as exc:
-            print(f"[tracing] failed to init Elasticsearch client: {exc}")
+            _es_stats["last_error"] = f"failed to connect to Elasticsearch: {exc}"
+            log.warning("[tracing] %s", _es_stats["last_error"])
             _es_client = None
         return _es_client
 
@@ -131,17 +174,28 @@ def _ensure_es_template(client, index: str) -> None:
                         "tool": {"type": "keyword"},
                         "error": {"type": "text"},
                         "latency_ms": {"type": "float"},
-                        "prompt": {"type": "flattened"},
-                        "output": {"type": "flattened"},
-                        "tool_args": {"type": "flattened"},
-                        "tool_result": {"type": "flattened"},
+                        # Payload fields are NOT mapped as `flattened`: a
+                        # flattened field only accepts a JSON object, and these
+                        # carry whatever the model/tool produced -- a bare
+                        # prompt string, a list, a number. Indexing a scalar
+                        # into a flattened field is rejected outright
+                        # (mapper_parsing_exception), which silently dropped
+                        # every llm_call/tool_call doc. They are serialised to
+                        # text by _es_payload() and mapped as searchable text.
+                        "prompt": {"type": "text"},
+                        "output": {"type": "text"},
+                        "tool_args": {"type": "text"},
+                        "tool_result": {"type": "text"},
+                        # `extra` is always a dict we build ourselves, so it can
+                        # stay structured and filterable in Kibana.
                         "extra": {"type": "flattened"},
                     }
                 }
             },
         )
     except Exception as exc:
-        print(f"[tracing] failed to ensure index template for {index}: {exc}")
+        _es_stats["last_error"] = f"failed to ensure index template for {index}: {exc}"
+        log.warning("[tracing] %s", _es_stats["last_error"])
 
 
 def _jsonable(value: Any) -> Any:
@@ -163,6 +217,26 @@ def _jsonable(value: Any) -> Any:
     content = getattr(value, "content", None)
     if content is not None:
         return _jsonable(content)
+    return str(value)
+
+
+def _es_payload(value: Any) -> Any:
+    """Render one trace payload field for Elasticsearch.
+
+    The local JSONL keeps the rich structure (that is what the Traces tab and
+    the eval harness read). Elasticsearch gets a string, because a single
+    field has one mapping while these payloads vary in shape from document to
+    document -- prompts are strings, outputs are objects, tool results are
+    anything. Serialising here is what keeps the index from rejecting docs."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (dict, list, tuple)):
+        try:
+            return json.dumps(value, default=str, ensure_ascii=False)
+        except Exception:
+            return str(value)
     return str(value)
 
 
@@ -191,9 +265,11 @@ class Tracer:
         self.agent = agent
         self.model = model
         self.index = AGENT_INDEX[agent]
-        # ES on by default whenever a URL is configured; callers can force off.
-        self.to_es = bool(settings.ELASTICSEARCH_URL) if to_es is None else to_es
+        # ES on by default whenever a trace sink URL is configured; callers
+        # can force it off.
+        self.to_es = bool(_trace_es_config()[0]) if to_es is None else to_es
 
+        self.runs_dir = Path(runs_dir)
         self.run_dir = Path(runs_dir) / run_id
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.path = self.run_dir / f"{agent}.jsonl"
@@ -254,15 +330,28 @@ class Tracer:
         client = _get_es_client()
         if client is None:
             return
+        es_doc = dict(doc)
+        for field in ("prompt", "output", "tool_args", "tool_result"):
+            es_doc[field] = _es_payload(doc.get(field))
+        if not isinstance(es_doc.get("extra"), dict):
+            es_doc["extra"] = None
         try:
             _ensure_es_template(client, self.index)
-            client.index(index=self.index, document=doc)
+            client.index(index=self.index, document=es_doc)
+            with _es_lock:
+                _es_stats["sent"] += 1
         except Exception as exc:
-            print(f"[tracing] failed to write trace to ES ({self.index}, run={self.run_id}): {exc}")
+            with _es_lock:
+                _es_stats["failed"] += 1
+                _es_stats["last_error"] = f"write to {self.index} failed: {exc}"
+            log.warning("[tracing] failed to write trace to ES (%s, run=%s): %s",
+                        self.index, self.run_id, exc)
 
     # -- read-back ----------------------------------------------------------
     def read_events(self) -> list[dict]:
-        return read_run_events(self.run_id, self.agent)
+        # Honour this tracer's runs_dir -- read_run_events defaults to the
+        # repo-level runs/, which is not where a relocated tracer wrote.
+        return read_run_events(self.run_id, self.agent, runs_dir=self.runs_dir)
 
 
 def read_run_events(run_id: str, agent: Optional[str] = None, runs_dir: Path = RUNS_DIR) -> list[dict]:

@@ -99,7 +99,10 @@ def run_window_loop(
 
         if reports:
             try:
-                triage = agent.triage_window(reports)
+                # Group this window's traced steps under a window-scoped task
+                # id (the Traces tab and the ES indices both key on task_id).
+                triage = agent.triage_window(
+                    reports, task_id=f"window-{until.strftime('%Y%m%dT%H%M%SZ')}")
             except Exception as exc:
                 # One bad LLM call must not kill a long-running watcher.
                 on_event({

@@ -17,6 +17,7 @@ from typing import Optional
 from cybersecurity_agent.agents.id_agent.agent import IDAgent
 from cybersecurity_agent.agents.id_agent.es_source import ESLogSource
 from cybersecurity_agent.agents.id_agent.runner import run_window_loop
+from cybersecurity_agent.utils.tracing import Tracer
 
 _MAX_EVENTS = 300
 _MAX_FINDINGS = 200
@@ -53,6 +54,7 @@ class WatcherState:
         self.stop_event: Optional[threading.Event] = None
         self.status = "idle"                            # idle | connecting | running | error
         self.status_detail = ""
+        self.run_id: Optional[str] = None               # trace run id of the live watcher
 
     # -- written from the worker thread ---------------------------------
     def record(self, evt: dict) -> None:
@@ -105,6 +107,7 @@ class WatcherState:
                 "windows": list(self.windows),
                 "status": self.status,
                 "status_detail": self.status_detail,
+                "run_id": self.run_id,
             }
 
     def is_running(self) -> bool:
@@ -124,7 +127,13 @@ class WatcherState:
 
         def _worker() -> None:
             try:
-                agent = IDAgent(model_name=model_name)
+                # The live watcher is traced exactly like the eval path: its
+                # prompts/tools/verdicts go to runs/<run_id>/id.jsonl and to
+                # the id-agent-traces index. Without a tracer attached here the
+                # watcher produced no trace record at all.
+                self.run_id = f"id-live-{time.strftime('%Y%m%d-%H%M%S')}"
+                tracer = Tracer(self.run_id, "id", model=model_name)
+                agent = IDAgent(model_name=model_name, tracer=tracer)
                 source = ESLogSource(url=es_url)
                 self.set_status("connecting", f"connecting to {source.url} ...")
                 if not _wait_for_es(source, stop_event):
