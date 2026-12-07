@@ -41,8 +41,6 @@ CORE_BANKING_IP="10.10.2.10"
 TRANSACTIONS_IP="10.10.2.11"
 SUPPLY_CHAIN_IP="10.10.2.12"
 POSTGRES_IP="10.10.3.10"
-PROMETHEUS_IP="10.10.4.10"
-GRAFANA_IP="10.10.4.11"
 
 # --- Campaign state, persisted across script invocations within this
 # container's lifetime (random_campaign.sh re-execs a fresh script each
