@@ -193,9 +193,9 @@ def scan_once(model_name: str, es_url: str, window_seconds: int) -> None:
     if not source.wait_until_ready(retries=3, delay=1.0):
         st.error(f"Elasticsearch at {source.url} is not reachable")
         return
-    active_ips, reports = collect_window(source, since, until)
+    active_ips, reports, all_summaries = collect_window(source, since, until)
     state.record({"type": "window_result", "since": since, "until": until,
-                  "active_ips": active_ips, "flagged": reports})
+                  "active_ips": active_ips, "flagged": reports, "all_summaries": all_summaries})
     if not reports:
         state.record({"type": "window_done", "since": since, "until": until,
                       "flagged": 0, "anomalous": 0, "benign": 0})
@@ -283,11 +283,43 @@ def watcher_tab() -> None:
         snap = state.snapshot()
         status, detail = snap["status"], snap["status_detail"]
         if state.is_running():
-            st.success(f"Watcher running — {detail}") if status == "running" else st.info(f"Watcher starting — {detail}")
+            if status == "running":
+                st.success(f"Watcher running — {detail}")
+            else:
+                st.info(f"Watcher starting — {detail}")
         elif status == "error":
             st.error(detail or "Watcher stopped with an error.")
         else:
             st.warning("Watcher stopped. Hit Start, or triage a single window.")
+
+        last_window_result = next(
+            (e for e in reversed(snap["events"]) if e["type"] == "window_result"), None)
+        st.subheader("Live traffic (last window)")
+        if last_window_result is None:
+            st.caption("No window polled yet — first result lands within one window interval.")
+        else:
+            st.caption(
+                f"{last_window_result['since']:%H:%M:%S}–{last_window_result['until']:%H:%M:%S} · "
+                f"{last_window_result['active_ips']} active IP(s)"
+            )
+            summaries = last_window_result.get("all_summaries") or []
+            if not summaries:
+                st.caption("No traffic in this window.")
+            else:
+                rows = [{
+                    "Source IP": s["source_ip"],
+                    "Access reqs": s["access_requests"],
+                    "App reqs": s["app_requests"],
+                    "Distinct paths": s["distinct_paths"],
+                    "4xx": s["client_errors"],
+                    "nginx errors": s["error_lines"],
+                    "Suricata alerts": s["net_alerts"],
+                    "Services": ", ".join(s["services"]) or "—",
+                    "Flagged?": "🚨" if s["source_ip"] in {
+                        r["source_ip"] for r in last_window_result.get("flagged") or []
+                    } else "—",
+                } for s in summaries]
+                st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
         findings = snap["findings"]
         flagged = [f for f in findings if f["ai_flagged"]]

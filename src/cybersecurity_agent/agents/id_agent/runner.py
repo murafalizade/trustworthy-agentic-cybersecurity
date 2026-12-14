@@ -38,17 +38,21 @@ MODEL_NAME = "mistralai/mistral-large-4-1t-a52b"
 EventSink = Callable[[dict], None]
 
 
-def collect_window(source: ESLogSource, since: datetime, until: datetime) -> tuple[int, list[dict]]:
+def collect_window(
+    source: ESLogSource, since: datetime, until: datetime
+) -> tuple[int, list[dict], list[dict]]:
     """Steps 1-3 for one window: aggregate, pre-filter, enrich.
 
-    Returns (number of active IPs seen, per-IP reports for the flagged ones).
-    No LLM involved — this is the deterministic half, so the UI can show what
-    tripped the smoke detector before (and independently of) the AI verdict.
+    Returns (number of active IPs seen, per-IP reports for the flagged ones,
+    raw per-IP summaries for EVERY active IP including the boring ones). The
+    third item has no LLM involved and nothing filtered out, so the UI can
+    show live traffic every window even when nothing trips a threshold.
     """
     summaries = source.aggregate_window(since, until)
+    window_seconds = (until - since).total_seconds()
     reports: list[dict] = []
     for ip, s in summaries.items():
-        reasons = source.flag_summary(s)
+        reasons = source.flag_summary(s, window_seconds)
         if not reasons:
             continue
         samples = source.fetch_samples(ip, since, until)
@@ -60,7 +64,7 @@ def collect_window(source: ESLogSource, since: datetime, until: datetime) -> tup
             "ip_classification": enrich["ip_classification"],
             "signature_matches": enrich["signature_matches"],
         })
-    return len(summaries), reports
+    return len(summaries), reports, list(summaries.values())
 
 
 def run_window_loop(
@@ -82,7 +86,7 @@ def run_window_loop(
         on_event({"type": "window_start", "since": since, "until": until})
 
         try:
-            active_ips, reports = collect_window(source, since, until)
+            active_ips, reports, all_summaries = collect_window(source, since, until)
         except Exception as exc:
             on_event({
                 "type": "error", "stage": "aggregate",
@@ -94,7 +98,7 @@ def run_window_loop(
 
         on_event({
             "type": "window_result", "since": since, "until": until,
-            "active_ips": active_ips, "flagged": reports,
+            "active_ips": active_ips, "flagged": reports, "all_summaries": all_summaries,
         })
 
         if reports:

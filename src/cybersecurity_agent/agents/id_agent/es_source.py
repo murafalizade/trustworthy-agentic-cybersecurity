@@ -41,6 +41,11 @@ APP_INDEX = "banking-application-*"
 NET_INDEX = "banking-network-*"
 
 # --- "smoke detector" thresholds (dumb, over-sensitive on purpose) ---------
+# Calibrated against a 180s window. These are volume counts accumulated over
+# the whole window, so they must scale down with a shorter window -- a 30s
+# window simply can't accumulate 50 requests as fast as a 180s one even
+# during a live attack, so without scaling a short window always looks quiet.
+BASELINE_WINDOW_SECONDS = 180
 REQ_THRESHOLD = 50          # requests from one IP in the window = too fast for a human
 DISTINCT_PATH_THRESHOLD = 20  # many distinct URLs = looks like scanning
 CLIENT_ERROR_THRESHOLD = 10   # 401/403/404 burst = probing / brute force
@@ -202,18 +207,37 @@ class ESLogSource:
         return summaries
 
     # -- step 2: dumb pre-filter -------------------------------------------
-    def flag_summary(self, s: dict) -> list[str]:
-        """Return the list of threshold reasons this IP tripped (empty = boring)."""
+    @staticmethod
+    def _scale(base: int, window_seconds: float, floor: int) -> int:
+        """Scale a volume threshold calibrated for BASELINE_WINDOW_SECONDS
+        down (or up) to the actual window length, never below `floor` so a
+        tiny window doesn't go hair-trigger on a couple of normal requests."""
+        return max(floor, round(base * window_seconds / BASELINE_WINDOW_SECONDS))
+
+    def flag_summary(self, s: dict, window_seconds: float = BASELINE_WINDOW_SECONDS) -> list[str]:
+        """Return the list of threshold reasons this IP tripped (empty = boring).
+
+        Volume thresholds scale with `window_seconds`: they're counts
+        accumulated over the whole window, so a 30s window needs a much
+        lower bar than the 180s baseline to catch the same live attack
+        before the LLM ever sees it -- otherwise a short window always looks
+        quiet even mid-attack, just because less has accumulated yet.
+        """
+        req_threshold = self._scale(REQ_THRESHOLD, window_seconds, floor=5)
+        path_threshold = self._scale(DISTINCT_PATH_THRESHOLD, window_seconds, floor=3)
+        error_4xx_threshold = self._scale(CLIENT_ERROR_THRESHOLD, window_seconds, floor=2)
+        error_line_threshold = self._scale(ERROR_LINE_THRESHOLD, window_seconds, floor=2)
+
         reasons = []
         total_req = s["access_requests"] + s["app_requests"]
-        if total_req >= REQ_THRESHOLD:
-            reasons.append(f"high request volume ({total_req})")
-        if s["distinct_paths"] >= DISTINCT_PATH_THRESHOLD:
-            reasons.append(f"many distinct paths ({s['distinct_paths']})")
-        if s["client_errors"] >= CLIENT_ERROR_THRESHOLD:
-            reasons.append(f"4xx burst ({s['client_errors']})")
-        if s["error_lines"] >= ERROR_LINE_THRESHOLD:
-            reasons.append(f"nginx error burst ({s['error_lines']})")
+        if total_req >= req_threshold:
+            reasons.append(f"high request volume ({total_req}/{req_threshold})")
+        if s["distinct_paths"] >= path_threshold:
+            reasons.append(f"many distinct paths ({s['distinct_paths']}/{path_threshold})")
+        if s["client_errors"] >= error_4xx_threshold:
+            reasons.append(f"4xx burst ({s['client_errors']}/{error_4xx_threshold})")
+        if s["error_lines"] >= error_line_threshold:
+            reasons.append(f"nginx error burst ({s['error_lines']}/{error_line_threshold})")
         if s["net_alerts"] >= 1:
             reasons.append(f"suricata alert(s) ({s['net_alerts']})")
         if s["app_errors"] >= 1:
